@@ -219,7 +219,7 @@ class GPU12toNConverter:
 class Converter8ijToMP4:
     """Main converter class for .8ij to MP4"""
 
-    def __init__(self, config: ConversionConfig, num_cpu_workers: int = 16, gpu_id: int = 0, ffmpeg_path: str = '/opt/8i/bin/ffmpeg'):
+    def __init__(self, config: ConversionConfig, num_cpu_workers: int = 32, gpu_id: int = 0, ffmpeg_path: str = '/opt/8i/bin/ffmpeg'):
         """
         Initialize converter
 
@@ -631,13 +631,16 @@ class Converter8ijToMP4:
 
                         # Step 2: CPU decode (12-bit JPEG → uint16)
                         frames_12bit = self.decode_batch_parallel(jpeg_data_list)
+                        del jpeg_data_list  # Free ~48MB
 
                         # Step 3: GPU conversion (uint16 → uint8 with gamma)
                         frames_8bit = self.gpu_converter.convert_batch(frames_12bit, info.gamma)
+                        del frames_12bit  # Free ~592MB (largest memory savings!)
 
                         # Step 4: Send to NVENC via ffmpeg stdin
                         for frame_8bit in frames_8bit:
                             ffmpeg_proc.stdin.write(frame_8bit.tobytes())
+                        del frames_8bit  # Free ~592MB
 
                         pbar.update(len(batch_frames))
 
@@ -776,7 +779,7 @@ def main():
     parser.add_argument('output', type=Path, help='Output MP4 file')
     parser.add_argument('--bit-depth', type=int, choices=[8, 10], default=8,
                         help='Output bit depth: 8 (default) or 10 (higher quality, HEVC only)')
-    parser.add_argument('--workers', type=int, default=16, help='Number of CPU workers (default: 16)')
+    parser.add_argument('--workers', type=int, default=32, help='Number of CPU workers (default: 32)')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID (default: 0)')
     parser.add_argument('--batch', type=int, default=16, help='Batch size (default: 16)')
     parser.add_argument('--max-frames', type=int, default=None, help='Process only first N frames (for testing)')
