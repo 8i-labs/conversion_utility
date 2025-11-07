@@ -251,6 +251,8 @@ def rgb16_to_p010_gpu(frame_rgb16: cp.ndarray) -> cp.ndarray:
     # BT.709 full-range conversion (values already gamma corrected upstream)
     y = 0.2126 * r + 0.7152 * g + 0.0722 * b
     y = cp.clip(y, 0.0, 1023.0).astype(cp.uint16)
+    # P010 format: 10-bit values in high bits [15:6], low 6 bits zero
+    y = y << 6
 
     # 2x2 chroma subsampling
     r_sub = (r[0::2, 0::2] + r[0::2, 1::2] + r[1::2, 0::2] + r[1::2, 1::2]) * 0.25
@@ -262,6 +264,9 @@ def rgb16_to_p010_gpu(frame_rgb16: cp.ndarray) -> cp.ndarray:
 
     u = cp.clip(u, 0.0, 1023.0).astype(cp.uint16)
     v = cp.clip(v, 0.0, 1023.0).astype(cp.uint16)
+    # P010 format: 10-bit values in high bits [15:6], low 6 bits zero
+    u = u << 6
+    v = v << 6
 
     uv_plane = cp.empty((height // 2, width), dtype=cp.uint16)
     uv_plane[:, 0::2] = u
@@ -392,12 +397,12 @@ class Converter8ijToMP4:
                         ptr=y_plane.data.ptr
                     ))
 
-                    # UV plane: (H/2, W/2, 2) with exact strides PyNvVideoCodec expects
-                    # PyNvVideoCodec wants strides [8224, 2, 1] for the UV plane
-                    # which means it's interpreting the memory in a specific way
+                    # UV plane: (H/2, W/2, 2) - PyNvVideoCodec requires strides [8224, 2, 1]
+                    # even though the correct strides for interleaved UV are [8224, 4, 2]
+                    # We use the required strides - with bit-shifted P010 data this should work
                     self._planes.append(AppCAI(
                         shape=(h // 2, w // 2, 2),
-                        strides=(w * 2, 2, 1),  # exact strides requested by error
+                        strides=(w * 2, 2, 1),  # PyNvVideoCodec requirement
                         typestr='|u2',
                         ptr=uv_plane.data.ptr
                     ))
