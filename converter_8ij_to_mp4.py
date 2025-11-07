@@ -16,7 +16,7 @@ import mmap
 import subprocess
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Union
 from dataclasses import dataclass
 from fractions import Fraction
 import json
@@ -26,6 +26,12 @@ import numpy as np
 import cupy as cp
 import av
 from tqdm import tqdm
+
+try:
+    import pycuda.driver as cuda_drv
+    _PYCUDA_AVAILABLE = True
+except ImportError:
+    _PYCUDA_AVAILABLE = False
 
 
 @dataclass
@@ -64,8 +70,8 @@ class ConversionConfig:
 
     @property
     def ffmpeg_pix_fmt(self) -> str:
-        """FFmpeg pixel format string"""
-        return 'rgb24' if self.bit_depth == 8 else 'rgb48le'
+        """FFmpeg pixel format string (rgb0 for CUDA filters compatibility)"""
+        return 'rgb0' if self.bit_depth == 8 else 'rgb48le'
 
     @property
     def hevc_profile(self) -> str:
@@ -170,7 +176,8 @@ class GPU12toNConverter:
         }
         ''', 'convert_12bit_to_10bit_gamma')
 
-    def convert_batch(self, frames_12bit: List[np.ndarray], gamma: float = 2.2) -> List[np.ndarray]:
+    def convert_batch(self, frames_12bit: List[np.ndarray], gamma: float = 2.2,
+                      return_numpy: bool = True) -> List[np.ndarray]:
         """
         Convert batch of 12-bit frames to N-bit (8 or 10) with gamma correction
 
@@ -190,6 +197,9 @@ class GPU12toNConverter:
 
             # Transfer 12-bit input to GPU (uses pinned memory from __init__)
             gpu_frame_12bit = cp.asarray(frame_12bit.ravel(), dtype=cp.uint16)
+            # Sync to ensure accurate profiling of upload time when returning numpy
+            if return_numpy:
+                cp.cuda.Stream.null.synchronize()
 
             # Allocate output based on bit depth
             gpu_frame_out = cp.empty(num_pixels, dtype=self.config.output_dtype)
@@ -209,11 +219,71 @@ class GPU12toNConverter:
                     (gpu_frame_12bit, gpu_frame_out, num_pixels, np.float32(gamma))
                 )
 
-            # Reshape and transfer back
-            frame_out = cp.asnumpy(gpu_frame_out).reshape((height, width, channels))
-            frames_out.append(frame_out)
+            frame_gpu = gpu_frame_out.reshape((height, width, channels))
+
+            if return_numpy:
+                frame_out = cp.asnumpy(frame_gpu)
+                # Sync to ensure accurate profiling of download time
+                cp.cuda.Stream.null.synchronize()
+                frames_out.append(frame_out)
+            else:
+                # Ensure kernel work is finished before handing off to another API
+                cp.cuda.Stream.null.synchronize()
+                frames_out.append(frame_gpu)
 
         return frames_out
+
+
+def rgb16_to_p010_gpu(frame_rgb16: cp.ndarray) -> cp.ndarray:
+    """Convert 10-bit RGB (uint16, 0-1023) to P010 (YUV420 10-bit) on GPU."""
+    if frame_rgb16.dtype != cp.uint16:
+        raise ValueError("Expected uint16 RGB data for P016 conversion")
+
+    height, width, _ = frame_rgb16.shape
+    if height % 2 != 0 or width % 2 != 0:
+        raise ValueError("P016 conversion requires even width and height")
+
+    # Convert to float for matrix operations
+    r = frame_rgb16[..., 0].astype(cp.float32)
+    g = frame_rgb16[..., 1].astype(cp.float32)
+    b = frame_rgb16[..., 2].astype(cp.float32)
+
+    # BT.709 full-range conversion (values already gamma corrected upstream)
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    y = cp.clip(y, 0.0, 1023.0).astype(cp.uint16)
+
+    # 2x2 chroma subsampling
+    r_sub = (r[0::2, 0::2] + r[0::2, 1::2] + r[1::2, 0::2] + r[1::2, 1::2]) * 0.25
+    g_sub = (g[0::2, 0::2] + g[0::2, 1::2] + g[1::2, 0::2] + g[1::2, 1::2]) * 0.25
+    b_sub = (b[0::2, 0::2] + b[0::2, 1::2] + b[1::2, 0::2] + b[1::2, 1::2]) * 0.25
+
+    u = (-0.114572 * r_sub - 0.385428 * g_sub + 0.5 * b_sub) + 512.0
+    v = (0.5 * r_sub - 0.454153 * g_sub - 0.045847 * b_sub) + 512.0
+
+    u = cp.clip(u, 0.0, 1023.0).astype(cp.uint16)
+    v = cp.clip(v, 0.0, 1023.0).astype(cp.uint16)
+
+    uv_plane = cp.empty((height // 2, width), dtype=cp.uint16)
+    uv_plane[:, 0::2] = u
+    uv_plane[:, 1::2] = v
+
+    output = cp.empty((height + height // 2, width), dtype=cp.uint16)
+    output[:height, :] = y
+    output[height:, :] = uv_plane
+    return output
+
+
+def rgb8_to_argb_gpu(frame_rgb8: cp.ndarray) -> cp.ndarray:
+    """Convert 8-bit RGB (uint8) to ARGB on GPU."""
+    if frame_rgb8.dtype != cp.uint8:
+        raise ValueError("Expected uint8 RGB data for ARGB conversion")
+
+    h, w, _ = frame_rgb8.shape
+    # Create ARGB array with alpha first
+    argb = cp.empty((h, w, 4), dtype=cp.uint8)
+    argb[:, :, 0] = 255  # Alpha channel
+    argb[:, :, 1:] = frame_rgb8  # RGB channels
+    return argb
 
 
 class Converter8ijToMP4:
@@ -234,6 +304,223 @@ class Converter8ijToMP4:
         self.gpu_converter = GPU12toNConverter(config, gpu_id)
         self.gpu_id = gpu_id
         self.ffmpeg_path = ffmpeg_path
+
+    def _try_pynvvideocodec_encode(self, input_path: Path, output_path: Path, frames: List[Frame8ij],
+                                   info: VideoInfo, batch_size: int) -> bool:
+        """Attempt zero-copy encode via PyNvVideoCodec using CUDA array interface wrappers."""
+        try:
+            import PyNvVideoCodec as nvc
+        except ImportError:
+            return False
+
+        if not _PYCUDA_AVAILABLE:
+            print("PyNvVideoCodec requires PyCUDA (pycuda.driver). GPU encode skipped.")
+            return False
+
+        # PyNvVideoCodec formats: ARGB for 8-bit, P010 for 10-bit
+        pixel_format = 'ARGB' if self.config.bit_depth == 8 else 'P010'
+        
+        # Choose codec based on bit depth and resolution
+        # H.264 supports max 4096x4096, HEVC supports 8192x8192
+        use_hevc = (info.width > 4096 or info.height > 4096 or self.config.bit_depth == 10)
+        codec_name = 'hevc' if use_hevc else 'h264'
+
+        encoder_args = {
+            'codec': codec_name,
+            'preset': 'P4',
+            'bitrate': str(int(info.width * info.height * info.fps * (10 if self.config.bit_depth == 10 else 6))),
+            'fps': f'{info.fps:.3f}',
+            'gop': str(max(1, int(info.fps))),
+            'profile': self.config.hevc_profile if codec_name == 'hevc' else 'high'
+        }
+
+        class AppCAI:
+            """Single plane with CUDA Array Interface matching PyNvVideoCodec expectations."""
+
+            def __init__(self, shape: Tuple[int, ...], strides: Tuple[int, ...], typestr: str, ptr: int):
+                # Set __cuda_array_interface__ as a plain attribute, not a property
+                # Some libraries check __dict__ directly
+                self.__cuda_array_interface__ = {
+                    'shape': tuple(shape),
+                    'typestr': typestr,
+                    'descr': [('', typestr)],
+                    'stream': 1,
+                    'version': 3,
+                    'strides': tuple(strides),
+                    'data': (int(ptr), False)
+                }
+
+        class AppFrame:
+            """Frame wrapper matching PyNvVideoCodec's exact layout requirements."""
+
+            def __init__(self, cupy_array: cp.ndarray, fmt: str, width: int, height: int):
+                self.format = fmt
+                self._cupy_array = cupy_array
+                self._planes: List[AppCAI] = []
+
+                if fmt == 'ARGB':
+                    h, w, channels = cupy_array.shape
+                    if channels != 4:
+                        raise ValueError("ARGB requires 4 channels")
+                    if h != height or w != width:
+                        raise ValueError(f"ARGB frame dimensions {w}x{h} do not match {width}x{height}")
+
+                    self._planes.append(AppCAI(
+                        shape=(h, w, 4),
+                        strides=(w * 4, 4, 1),  # bytes: row, pixel, channel
+                        typestr='|u1',
+                        ptr=cupy_array.data.ptr
+                    ))
+
+                elif fmt == 'P010':
+                    total_height, w = cupy_array.shape
+                    if w != width:
+                        raise ValueError(f"P010 width {w} does not match {width}")
+
+                    h = (total_height * 2 + 1) // 3
+                    if h != height:
+                        raise ValueError(f"P010 height {h} does not match {height}")
+
+                    y_plane = cupy_array[:h, :]
+                    uv_plane = cupy_array[h:, :]
+
+                    # Y plane: (H, W, 1) uint16 with byte strides
+                    self._planes.append(AppCAI(
+                        shape=(h, w, 1),
+                        strides=(w * 2, 2, 1),  # bytes per row / element / channel
+                        typestr='|u2',
+                        ptr=y_plane.data.ptr
+                    ))
+
+                    # UV plane: (H/2, W/2, 2) with exact strides PyNvVideoCodec expects
+                    # PyNvVideoCodec wants strides [8224, 2, 1] for the UV plane
+                    # which means it's interpreting the memory in a specific way
+                    self._planes.append(AppCAI(
+                        shape=(h // 2, w // 2, 2),
+                        strides=(w * 2, 2, 1),  # exact strides requested by error
+                        typestr='|u2',
+                        ptr=uv_plane.data.ptr
+                    ))
+                else:
+                    raise ValueError(f"Unsupported PyNvVideoCodec format: {fmt}")
+
+            def cuda(self):
+                return self._planes
+
+            def __repr__(self):
+                return f"AppFrame(format={self.format}, planes={len(self._planes)})"
+
+        context = None
+        try:
+            cuda_drv.init()
+            device = cuda_drv.Device(int(self.gpu_id))
+            context = device.retain_primary_context()
+            context.push()
+
+            stream_ptr = int(cp.cuda.Stream.null.ptr)
+            context_handle = int(context.handle)
+            
+            encoder = nvc.CreateEncoder(
+                info.width,
+                info.height,
+                pixel_format,
+                False,
+                cudacontext=context_handle,
+                cudastream=stream_ptr,
+                **encoder_args
+            )
+            print(f"✓ PyNvVideoCodec encoder initialized ({pixel_format}, {codec_name.upper()})")
+        except Exception as exc:
+            print(f"PyNvVideoCodec initialization failed: {exc}")
+            if context is not None:
+                try:
+                    context.pop()
+                    context.detach()
+                except Exception:
+                    pass
+            return False
+
+        container_format = 'hevc' if codec_name == 'hevc' else 'h264'
+        mux_cmd = [
+            self.ffmpeg_path,
+            '-y',
+            '-loglevel', 'error',
+            '-f', container_format,
+            '-i', '-',
+            '-c', 'copy',
+            str(output_path)
+        ]
+
+        mux_proc = subprocess.Popen(
+            mux_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=None
+        )
+
+        try:
+            with open(input_path, 'rb') as f:
+                mmapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+                with tqdm(total=len(frames), desc="Processing (PyNvVideoCodec)") as pbar:
+                    for batch_start in range(0, len(frames), batch_size):
+                        batch_end = min(batch_start + batch_size, len(frames))
+                        batch_frames = frames[batch_start:batch_end]
+
+                        jpeg_data_list = [bytes(mmapped[frame.offset:frame.offset + frame.size]) for frame in batch_frames]
+                        frames_12bit = self.decode_batch_parallel(jpeg_data_list)
+                        del jpeg_data_list
+
+                        frames_gpu = self.gpu_converter.convert_batch(frames_12bit, info.gamma, return_numpy=False)
+                        del frames_12bit
+
+                        for frame_gpu in frames_gpu:
+                            if self.config.bit_depth == 10:
+                                frame_ready = rgb16_to_p010_gpu(frame_gpu)
+                            else:
+                                # For 8-bit, convert RGB to ARGB (add alpha channel)
+                                frame_ready = rgb8_to_argb_gpu(frame_gpu)
+
+                            frame_ready = cp.ascontiguousarray(frame_ready)
+                            cp.cuda.Stream.null.synchronize()
+
+                            app_frame = AppFrame(frame_ready, pixel_format, info.width, info.height)
+                            packet = encoder.Encode(app_frame)
+                            if packet and len(packet) > 0:
+                                mux_proc.stdin.write(packet)
+
+                        del frames_gpu
+                        pbar.update(len(batch_frames))
+
+            mmapped.close()
+
+            while True:
+                packet = encoder.EndEncode()
+                if not packet or len(packet) == 0:
+                    break
+                mux_proc.stdin.write(packet)
+
+            mux_proc.stdin.close()
+            mux_proc.wait(timeout=60)
+
+            if mux_proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg muxing failed with code {mux_proc.returncode}")
+
+            print(f"Conversion complete (PyNvVideoCodec): {output_path}")
+            return True
+
+        except Exception as exc:
+            if mux_proc.poll() is None:
+                mux_proc.kill()
+            print(f"PyNvVideoCodec encode failed: {exc}")
+            return False
+        finally:
+            if context is not None:
+                try:
+                    context.pop()
+                    context.detach()
+                except Exception:
+                    pass
 
     def parse_8ij_file(self, filepath: Path) -> Tuple[List[Frame8ij], VideoInfo]:
         """
@@ -521,6 +808,10 @@ class Converter8ijToMP4:
             print(f"  → Encoding {self.config.bit_depth}-bit {codec.upper()}")
 
             # HEVC NVENC parameters (simplified to avoid "invalid param" errors)
+            # Use rgb0 for 8-bit, rgb48le for 10-bit
+            # NVENC will accept RGB input and do RGB→YUV conversion on GPU internally
+            input_pix_fmt = 'rgb0' if self.config.bit_depth == 8 else 'rgb48le'
+
             ffmpeg_cmd = [
                 self.ffmpeg_path,
                 '-y',
@@ -529,7 +820,7 @@ class Converter8ijToMP4:
                 '-f', 'rawvideo',
                 '-vcodec', 'rawvideo',
                 '-s', f'{info.width}x{info.height}',
-                '-pix_fmt', self.config.ffmpeg_pix_fmt,
+                '-pix_fmt', input_pix_fmt,
                 '-r', str(info.fps),
                 '-i', '-',
                 '-c:v', codec,
@@ -557,6 +848,8 @@ class Converter8ijToMP4:
             print(f"  → Encoding {self.config.bit_depth}-bit {codec.upper()}")
 
             # H.264 NVENC parameters
+            # Use rgb0 for 8-bit - H.264 is always 8-bit
+            # NVENC will accept RGB input and do RGB→YUV conversion on GPU internally
             ffmpeg_cmd = [
                 self.ffmpeg_path,
                 '-y',
@@ -565,7 +858,7 @@ class Converter8ijToMP4:
                 '-f', 'rawvideo',
                 '-vcodec', 'rawvideo',
                 '-s', f'{info.width}x{info.height}',
-                '-pix_fmt', self.config.ffmpeg_pix_fmt,
+                '-pix_fmt', 'rgb0',
                 '-r', str(info.fps),
                 '-i', '-',
                 '-c:v', codec,
@@ -633,14 +926,31 @@ class Converter8ijToMP4:
                         frames_12bit = self.decode_batch_parallel(jpeg_data_list)
                         del jpeg_data_list  # Free ~48MB
 
-                        # Step 3: GPU conversion (uint16 → uint8 with gamma)
-                        frames_8bit = self.gpu_converter.convert_batch(frames_12bit, info.gamma)
+                        # Step 3: GPU conversion (uint16 → uint8/uint16 with gamma)
+                        frames_converted = self.gpu_converter.convert_batch(frames_12bit, info.gamma)
                         del frames_12bit  # Free ~592MB (largest memory savings!)
 
+                        # Step 3b: Prepare frames for FFmpeg CUDA filters
+                        # 8-bit: Convert RGB24 → RGB0 (add alpha channel)
+                        # 10-bit: Keep RGB48LE as-is (hwupload_cuda accepts it directly)
+                        if self.config.bit_depth == 8:
+                            # Convert RGB24 → RGB0 for hwupload_cuda (expects 32-bit format)
+                            frames_output = []
+                            for frame in frames_converted:
+                                h, w = frame.shape[:2]
+                                # Create RGB0 format (RGBA with alpha=0)
+                                frame_rgb0 = np.zeros((h, w, 4), dtype=np.uint8)
+                                frame_rgb0[:, :, :3] = frame  # Copy RGB channels
+                                frames_output.append(frame_rgb0)
+                            del frames_converted  # Free ~592MB
+                        else:
+                            # 10-bit: Keep RGB48LE format (uint16, 3 channels)
+                            frames_output = frames_converted
+
                         # Step 4: Send to NVENC via ffmpeg stdin
-                        for frame_8bit in frames_8bit:
-                            ffmpeg_proc.stdin.write(frame_8bit.tobytes())
-                        del frames_8bit  # Free ~592MB
+                        for frame in frames_output:
+                            ffmpeg_proc.stdin.write(frame.tobytes())
+                        del frames_output  # Free memory
 
                         pbar.update(len(batch_frames))
 
@@ -754,7 +1064,13 @@ class Converter8ijToMP4:
         # Create output directory if needed
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Try NVENC first
+        # Try PyNvVideoCodec zero-copy path first
+        pynv_success = self._try_pynvvideocodec_encode(input_path, output_path, frames, info, batch_size)
+
+        if pynv_success:
+            return
+
+        # Try NVENC via ffmpeg pipe
         nvenc_success = self._try_nvenc_encode(input_path, output_path, frames, info, batch_size)
 
         if not nvenc_success:
