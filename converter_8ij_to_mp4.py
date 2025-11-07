@@ -6,13 +6,14 @@ Converts 12-bit JPEG sequences (.8ij) to H.264 MP4 using NVENC
 Pipeline:
 1. CPU: Decode 12-bit JPEG → uint16 (0-4095)
 2. GPU: Normalize to float32 (0-1) → Gamma correction → Convert to uint8 (0-255)
-3. GPU: Encode to H.264 using NVENC
+3. GPU: Encode to H.264 using NVENC (via ffmpeg subprocess) or libx264 (via PyAV)
+
+Encoding: Tries NVENC first, falls back to libx264 if NVENC unavailable
 """
 
 import struct
 import mmap
-import queue
-import threading
+import subprocess
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Tuple, Optional
@@ -46,25 +47,66 @@ class VideoInfo:
     gamma: float = 2.2
 
 
-class GPU12to8Converter:
+@dataclass
+class ConversionConfig:
+    """Configuration for conversion bit depth"""
+    bit_depth: int = 8  # 8 or 10
+
+    @property
+    def output_dtype(self) -> type:
+        """NumPy dtype for output frames"""
+        return np.uint8 if self.bit_depth == 8 else np.uint16
+
+    @property
+    def max_output_value(self) -> int:
+        """Maximum pixel value for bit depth"""
+        return 255 if self.bit_depth == 8 else 1023
+
+    @property
+    def ffmpeg_pix_fmt(self) -> str:
+        """FFmpeg pixel format string"""
+        return 'rgb24' if self.bit_depth == 8 else 'rgb48le'
+
+    @property
+    def hevc_profile(self) -> str:
+        """HEVC profile name"""
+        return 'main' if self.bit_depth == 8 else 'main10'
+
+    @property
+    def hevc_pix_fmt(self) -> str:
+        """HEVC output pixel format"""
+        return 'yuv420p' if self.bit_depth == 8 else 'yuv420p10le'
+
+
+class GPU12toNConverter:
     """
-    GPU converter for 12-bit to 8-bit with proper normalization and gamma correction
+    GPU converter for 12-bit to N-bit (8 or 10) with proper normalization and gamma correction
     Following the exact C++ pipeline from the source code
     """
 
-    def __init__(self, gpu_id: int = 0):
-        """Initialize GPU converter"""
+    def __init__(self, config: ConversionConfig, gpu_id: int = 0):
+        """Initialize GPU converter
+
+        Args:
+            config: Conversion configuration (bit depth settings)
+            gpu_id: GPU device ID
+        """
         cp.cuda.Device(gpu_id).use()
         self.gpu_id = gpu_id
+        self.config = config
 
-        # Compile CUDA kernel for conversion
+        # Enable pinned memory allocator for fast transfers (Phase 0)
+        # This provides 2x faster CPU<->GPU transfers
+        cp.cuda.set_pinned_memory_allocator(cp.cuda.PinnedMemoryPool().malloc)
+
+        # Compile CUDA kernels for conversion (both 8-bit and 10-bit)
         self._compile_kernels()
 
     def _compile_kernels(self):
-        """Compile optimized CUDA kernels"""
+        """Compile optimized CUDA kernels for both 8-bit and 10-bit conversion"""
 
-        # Kernel matching the C++ conversion pipeline
-        self.conversion_kernel = cp.RawKernel(r'''
+        # Kernel 1: 12-bit to 8-bit conversion (uint8 output, 0-255)
+        self.kernel_8bit = cp.RawKernel(r'''
         extern "C" __global__
         void convert_12bit_to_8bit_gamma(
             const unsigned short* __restrict__ input,   // 12-bit values (0-4095)
@@ -97,57 +139,101 @@ class GPU12to8Converter:
         }
         ''', 'convert_12bit_to_8bit_gamma')
 
+        # Kernel 2: 12-bit to 10-bit conversion (uint16 output, 0-1023)
+        self.kernel_10bit = cp.RawKernel(r'''
+        extern "C" __global__
+        void convert_12bit_to_10bit_gamma(
+            const unsigned short* __restrict__ input,    // 12-bit values (0-4095)
+            unsigned short* __restrict__ output,         // 10-bit output (stored in uint16)
+            const int num_pixels,
+            const float gamma)
+        {
+            int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels) return;
+
+            // Step 1: Read 12-bit value (0-4095)
+            unsigned short val_12bit = input[idx];
+
+            // Step 2: Normalize to float32 (0.0 - 1.0)
+            const float pixelNorm = 1.0f / 4095.0f;
+            float val_normalized = (float)val_12bit * pixelNorm;
+
+            // Step 3: Apply gamma correction
+            float val_gamma = powf(val_normalized, gamma);
+
+            // Step 4: Convert to 10-bit (0-1023)
+            float val_scaled = val_gamma * 1023.0f;
+
+            // Clamp and convert to uint16 with rounding
+            val_scaled = fminf(fmaxf(val_scaled, 0.0f), 1023.0f);
+            output[idx] = (unsigned short)(val_scaled + 0.5f);
+        }
+        ''', 'convert_12bit_to_10bit_gamma')
+
     def convert_batch(self, frames_12bit: List[np.ndarray], gamma: float = 2.2) -> List[np.ndarray]:
         """
-        Convert batch of 12-bit frames to 8-bit with gamma correction
+        Convert batch of 12-bit frames to N-bit (8 or 10) with gamma correction
 
         Args:
             frames_12bit: List of numpy arrays with uint16 values (0-4095)
             gamma: Gamma correction value (default 2.2 for 12-bit)
 
         Returns:
-            List of uint8 arrays (0-255)
+            List of uint8 arrays (0-255) for 8-bit mode
+            List of uint16 arrays (0-1023) for 10-bit mode
         """
-        frames_8bit = []
+        frames_out = []
 
         for frame_12bit in frames_12bit:
             height, width, channels = frame_12bit.shape
             num_pixels = height * width * channels
 
-            # Transfer to GPU
+            # Transfer 12-bit input to GPU (uses pinned memory from __init__)
             gpu_frame_12bit = cp.asarray(frame_12bit.ravel(), dtype=cp.uint16)
-            gpu_frame_8bit = cp.empty(num_pixels, dtype=cp.uint8)
 
-            # Launch kernel
+            # Allocate output based on bit depth
+            gpu_frame_out = cp.empty(num_pixels, dtype=self.config.output_dtype)
+
+            # Launch appropriate kernel based on bit depth
             threads_per_block = 256
             blocks = (num_pixels + threads_per_block - 1) // threads_per_block
 
-            self.conversion_kernel(
-                (blocks,), (threads_per_block,),
-                (gpu_frame_12bit, gpu_frame_8bit, num_pixels, gamma)
-            )
+            if self.config.bit_depth == 8:
+                self.kernel_8bit(
+                    (blocks,), (threads_per_block,),
+                    (gpu_frame_12bit, gpu_frame_out, num_pixels, np.float32(gamma))
+                )
+            else:  # 10-bit
+                self.kernel_10bit(
+                    (blocks,), (threads_per_block,),
+                    (gpu_frame_12bit, gpu_frame_out, num_pixels, np.float32(gamma))
+                )
 
             # Reshape and transfer back
-            frame_8bit = cp.asnumpy(gpu_frame_8bit).reshape((height, width, channels))
-            frames_8bit.append(frame_8bit)
+            frame_out = cp.asnumpy(gpu_frame_out).reshape((height, width, channels))
+            frames_out.append(frame_out)
 
-        return frames_8bit
+        return frames_out
 
 
 class Converter8ijToMP4:
     """Main converter class for .8ij to MP4"""
 
-    def __init__(self, num_cpu_workers: int = 16, gpu_id: int = 0):
+    def __init__(self, config: ConversionConfig, num_cpu_workers: int = 16, gpu_id: int = 0, ffmpeg_path: str = '/opt/8i/bin/ffmpeg'):
         """
         Initialize converter
 
         Args:
+            config: Conversion configuration (bit depth settings)
             num_cpu_workers: Number of CPU threads for parallel JPEG decode
             gpu_id: GPU device ID
+            ffmpeg_path: Path to ffmpeg binary with NVENC support
         """
+        self.config = config
         self.num_cpu_workers = num_cpu_workers
-        self.gpu_converter = GPU12to8Converter(gpu_id)
+        self.gpu_converter = GPU12toNConverter(config, gpu_id)
         self.gpu_id = gpu_id
+        self.ffmpeg_path = ffmpeg_path
 
     def parse_8ij_file(self, filepath: Path) -> Tuple[List[Frame8ij], VideoInfo]:
         """
@@ -291,7 +377,7 @@ class Converter8ijToMP4:
                             bpp=bpp,
                             num_frames=len(frames),
                             fps=fps,
-                            gamma=2.2 if bpp == 12 else 1.0
+                            gamma=1.0/2.2 if bpp == 12 else 1.0
                         )
                     else:
                         raise ValueError("Missing required INFO chunk")
@@ -304,7 +390,7 @@ class Converter8ijToMP4:
                     bpp=12,
                     num_frames=len(frames),
                     fps=30.0,
-                    gamma=2.2
+                    gamma=1.0/2.2
                 )
         else:
             # Default values
@@ -314,7 +400,7 @@ class Converter8ijToMP4:
                 bpp=12,
                 num_frames=len(frames),
                 fps=30.0,
-                gamma=2.2
+                gamma=1.0/2.2
             )
 
         print(f"Parsed {len(frames)} frames from {filepath}")
@@ -404,30 +490,190 @@ class Converter8ijToMP4:
             decoded = list(executor.map(self.decode_jpeg_12bit, jpeg_data_list))
         return decoded
 
-    def convert(self, input_path: Path, output_path: Path, batch_size: int = 16, max_frames: Optional[int] = None):
+    def _try_nvenc_encode(self, input_path: Path, output_path: Path, frames: List[Frame8ij],
+                          info: VideoInfo, batch_size: int) -> bool:
         """
-        Convert .8ij file to MP4 with hardware acceleration
+        Try to encode using NVENC via ffmpeg subprocess
 
-        Args:
-            input_path: Path to .8ij file
-            output_path: Path to output MP4
-            batch_size: Number of frames to process in parallel
-            max_frames: Maximum number of frames to process (None = all frames)
+        Returns:
+            True if successful, False if NVENC unavailable
         """
-        # Parse input file
-        frames, info = self.parse_8ij_file(input_path)
+        # Check if ffmpeg exists
+        if not Path(self.ffmpeg_path).exists():
+            return False
 
-        # Limit to subset if requested
-        if max_frames is not None:
-            frames = frames[:max_frames]
-            print(f"Processing subset: {len(frames)} frames (out of {info.num_frames} total)")
+        # Setup NVENC encoder via ffmpeg subprocess
+        print(f"Attempting NVENC hardware encoding via ffmpeg...")
 
-        # Create output directory if needed
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Check resolution and select appropriate codec
+        # NVENC H.264 max: 4096×4096
+        # NVENC HEVC max: 8192×8192
+        # Note: 10-bit requires HEVC (H.264 doesn't support 10-bit with NVENC)
+        use_hevc = info.width > 4096 or info.height > 4096 or self.config.bit_depth == 10
 
-        # Setup H.264 encoder (use libx264 software encoder)
-        # Note: NVENC hardware encoding not available on this system
-        print(f"Initializing libx264 encoder for {info.width}x{info.height} @ {info.fps} fps")
+        if use_hevc:
+            codec = 'hevc_nvenc'
+            if info.width > 4096 or info.height > 4096:
+                print(f"  → Using HEVC (resolution {info.width}×{info.height} exceeds H.264 4096px limit)")
+            elif self.config.bit_depth == 10:
+                print(f"  → Using HEVC (10-bit output requires HEVC)")
+
+            print(f"  → Encoding {self.config.bit_depth}-bit {codec.upper()}")
+
+            # HEVC NVENC parameters (simplified to avoid "invalid param" errors)
+            ffmpeg_cmd = [
+                self.ffmpeg_path,
+                '-y',
+                '-nostats',
+                '-loglevel', 'error',
+                '-f', 'rawvideo',
+                '-vcodec', 'rawvideo',
+                '-s', f'{info.width}x{info.height}',
+                '-pix_fmt', self.config.ffmpeg_pix_fmt,
+                '-r', str(info.fps),
+                '-i', '-',
+                '-c:v', codec,
+                '-preset', 'hq',
+                '-rc', 'vbr',
+                '-cq', '19',
+                '-profile:v', self.config.hevc_profile,
+                '-pix_fmt', self.config.hevc_pix_fmt,
+                '-g', str(int(info.fps)),
+                '-b:v', '0',
+                str(output_path)
+            ]
+        else:
+            codec = 'h264_nvenc'
+            profile = 'high'
+            level = '5.1'
+
+            # H.264 doesn't support 10-bit with NVENC (should never reach here due to check above)
+            if self.config.bit_depth == 10:
+                print(f"ERROR: H.264 does not support 10-bit with NVENC")
+                print(f"This should not happen - please report this bug")
+                return False
+
+            print(f"  → Using H.264")
+            print(f"  → Encoding {self.config.bit_depth}-bit {codec.upper()}")
+
+            # H.264 NVENC parameters
+            ffmpeg_cmd = [
+                self.ffmpeg_path,
+                '-y',
+                '-nostats',
+                '-loglevel', 'error',
+                '-f', 'rawvideo',
+                '-vcodec', 'rawvideo',
+                '-s', f'{info.width}x{info.height}',
+                '-pix_fmt', self.config.ffmpeg_pix_fmt,
+                '-r', str(info.fps),
+                '-i', '-',
+                '-c:v', codec,
+                '-preset', 'hq',
+                '-rc', 'vbr',
+                '-cq', '19',
+                '-profile:v', profile,
+                '-level', level,
+                '-pix_fmt', 'yuv420p',
+                '-g', str(int(info.fps)),
+                '-b:v', '0',
+                str(output_path)
+            ]
+
+        # Test if NVENC is available by starting ffmpeg
+        try:
+            # Set LD_LIBRARY_PATH to include NVIDIA libraries
+            import os
+            env = os.environ.copy()
+            env['LD_LIBRARY_PATH'] = '/usr/lib64:/usr/lib:/opt/8i/lib:' + env.get('LD_LIBRARY_PATH', '')
+
+            ffmpeg_proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,  # Discard stdout
+                stderr=None,  # Let stderr go to terminal (allows NVENC to work)
+                env=env
+            )
+
+            # Give ffmpeg a moment to fail if NVENC isn't available
+            import time as time_module
+            time_module.sleep(0.1)
+
+            # Check if ffmpeg is still running
+            if ffmpeg_proc.poll() is not None:
+                # ffmpeg has already exited - likely NVENC error
+                print(f"NVENC initialization failed (ffmpeg exited early)")
+                print(f"Check terminal output above for FFmpeg error messages")
+                return False
+
+        except Exception as e:
+            print(f"Failed to start ffmpeg: {e}")
+            return False
+
+        print(f"✓ NVENC encoder initialized for {info.width}x{info.height} @ {info.fps} fps")
+        print(f"Converting {len(frames)} frames...")
+
+        # Process frames in batches
+        try:
+            with open(input_path, 'rb') as f:
+                mmapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+                with tqdm(total=len(frames), desc="Processing") as pbar:
+                    for batch_start in range(0, len(frames), batch_size):
+                        batch_end = min(batch_start + batch_size, len(frames))
+                        batch_frames = frames[batch_start:batch_end]
+
+                        # Step 1: Read JPEG data
+                        jpeg_data_list = []
+                        for frame in batch_frames:
+                            jpeg_data = bytes(mmapped[frame.offset:frame.offset + frame.size])
+                            jpeg_data_list.append(jpeg_data)
+
+                        # Step 2: CPU decode (12-bit JPEG → uint16)
+                        frames_12bit = self.decode_batch_parallel(jpeg_data_list)
+
+                        # Step 3: GPU conversion (uint16 → uint8 with gamma)
+                        frames_8bit = self.gpu_converter.convert_batch(frames_12bit, info.gamma)
+
+                        # Step 4: Send to NVENC via ffmpeg stdin
+                        for frame_8bit in frames_8bit:
+                            ffmpeg_proc.stdin.write(frame_8bit.tobytes())
+
+                        pbar.update(len(batch_frames))
+
+            # Close stdin and wait for ffmpeg
+            ffmpeg_proc.stdin.close()
+            ffmpeg_proc.wait(timeout=60)
+
+            if ffmpeg_proc.returncode != 0:
+                print(f"FFmpeg failed with return code {ffmpeg_proc.returncode}")
+                print(f"Check terminal output above for error details")
+                raise RuntimeError(f"FFmpeg encoding failed")
+
+            print(f"Conversion complete: {output_path}")
+            return True
+
+        except Exception as e:
+            # Kill ffmpeg if still running
+            if ffmpeg_proc.poll() is None:
+                ffmpeg_proc.kill()
+            print(f"NVENC encoding failed: {e}")
+            return False
+
+    def _fallback_libx264_encode(self, input_path: Path, output_path: Path, frames: List[Frame8ij],
+                                  info: VideoInfo, batch_size: int):
+        """
+        Fallback encoding using libx264 via PyAV (8-bit only)
+        """
+        # libx264 doesn't support 10-bit output - require NVENC with HEVC
+        if self.config.bit_depth == 10:
+            raise RuntimeError(
+                "Cannot use 10-bit output with libx264 fallback encoder.\n"
+                "10-bit encoding requires NVENC with HEVC.\n"
+                "Please ensure ffmpeg with NVENC support is available."
+            )
+
+        print(f"Using libx264 software encoder (8-bit only) for {info.width}x{info.height} @ {info.fps} fps")
         container = av.open(str(output_path), 'w')
         stream = container.add_stream('libx264', rate=Fraction(int(info.fps), 1))
         stream.width = info.width
@@ -452,25 +698,23 @@ class Converter8ijToMP4:
                     batch_end = min(batch_start + batch_size, len(frames))
                     batch_frames = frames[batch_start:batch_end]
 
-                    # Step 1: Read JPEG data from memory-mapped file
+                    # Step 1: Read JPEG data
                     jpeg_data_list = []
                     for frame in batch_frames:
                         jpeg_data = bytes(mmapped[frame.offset:frame.offset + frame.size])
                         jpeg_data_list.append(jpeg_data)
 
-                    # Step 2: CPU parallel decode (12-bit JPEG → uint16)
+                    # Step 2: CPU decode (12-bit JPEG → uint16)
                     frames_12bit = self.decode_batch_parallel(jpeg_data_list)
 
-                    # Step 3: GPU conversion (uint16 → normalize → gamma → uint8)
+                    # Step 3: GPU conversion (uint16 → uint8 with gamma)
                     frames_8bit = self.gpu_converter.convert_batch(frames_12bit, info.gamma)
 
-                    # Step 4: Encode with NVENC
+                    # Step 4: Encode with libx264
                     for frame_8bit in frames_8bit:
-                        # Convert RGB to YUV420p for encoder
                         frame_av = av.VideoFrame.from_ndarray(frame_8bit, format='rgb24')
                         frame_av = frame_av.reformat(format='yuv420p')
 
-                        # Encode frame
                         for packet in stream.encode(frame_av):
                             container.mux(packet)
 
@@ -484,18 +728,59 @@ class Converter8ijToMP4:
         container.close()
         print(f"Conversion complete: {output_path}")
 
+    def convert(self, input_path: Path, output_path: Path, batch_size: int = 16, max_frames: Optional[int] = None):
+        """
+        Convert .8ij file to MP4 with hardware acceleration
+
+        Tries NVENC first, falls back to libx264 if unavailable.
+
+        Args:
+            input_path: Path to .8ij file
+            output_path: Path to output MP4
+            batch_size: Number of frames to process in parallel
+            max_frames: Maximum number of frames to process (None = all frames)
+        """
+        # Parse input file
+        frames, info = self.parse_8ij_file(input_path)
+
+        # Limit to subset if requested
+        if max_frames is not None:
+            frames = frames[:max_frames]
+            print(f"Processing subset: {len(frames)} frames (out of {info.num_frames} total)")
+
+        # Create output directory if needed
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Try NVENC first
+        nvenc_success = self._try_nvenc_encode(input_path, output_path, frames, info, batch_size)
+
+        if not nvenc_success:
+            # Fall back to libx264
+            print("\n" + "="*60)
+            print("WARNING: NVENC hardware encoding unavailable")
+            print("Falling back to libx264 software encoding")
+            print("Expected performance: ~5-10 fps (vs ~100-300 fps with NVENC)")
+            print("="*60 + "\n")
+            self._fallback_libx264_encode(input_path, output_path, frames, info, batch_size)
+
 
 def main():
     """Main entry point"""
     import argparse
 
-    parser = argparse.ArgumentParser(description='Convert .8ij files to MP4 with GPU acceleration')
+    parser = argparse.ArgumentParser(
+        description='Convert .8ij files to MP4/HEVC with GPU acceleration',
+        epilog='Supports 8-bit (default) or 10-bit HEVC output. Tries NVENC hardware encoding first, falls back to libx264 software encoding if unavailable.'
+    )
     parser.add_argument('input', type=Path, help='Input .8ij file')
     parser.add_argument('output', type=Path, help='Output MP4 file')
+    parser.add_argument('--bit-depth', type=int, choices=[8, 10], default=8,
+                        help='Output bit depth: 8 (default) or 10 (higher quality, HEVC only)')
     parser.add_argument('--workers', type=int, default=16, help='Number of CPU workers (default: 16)')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID (default: 0)')
     parser.add_argument('--batch', type=int, default=16, help='Batch size (default: 16)')
     parser.add_argument('--max-frames', type=int, default=None, help='Process only first N frames (for testing)')
+    parser.add_argument('--ffmpeg', type=str, default='/opt/8i/bin/ffmpeg', help='Path to ffmpeg binary (default: /opt/8i/bin/ffmpeg)')
 
     args = parser.parse_args()
 
@@ -504,8 +789,16 @@ def main():
         print(f"Error: Input file {args.input} not found")
         return 1
 
+    # Create conversion config
+    config = ConversionConfig(bit_depth=args.bit_depth)
+
     # Create converter and run
-    converter = Converter8ijToMP4(num_cpu_workers=args.workers, gpu_id=args.gpu)
+    converter = Converter8ijToMP4(
+        config=config,
+        num_cpu_workers=args.workers,
+        gpu_id=args.gpu,
+        ffmpeg_path=args.ffmpeg
+    )
 
     start_time = time.time()
     converter.convert(args.input, args.output, batch_size=args.batch, max_frames=args.max_frames)
@@ -516,6 +809,7 @@ def main():
     frames_processed = len(frames) if args.max_frames is None else min(args.max_frames, len(frames))
     fps = frames_processed / elapsed
     print(f"Performance: {frames_processed} frames in {elapsed:.1f}s = {fps:.1f} fps")
+    print(f"Output bit depth: {args.bit_depth}-bit")
 
     return 0
 
