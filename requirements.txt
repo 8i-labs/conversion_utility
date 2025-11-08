@@ -1,0 +1,43 @@
+# Core dependencies for 8ij to MP4 converter
+# Python 3.8+ required
+
+# === REQUIRED DEPENDENCIES ===
+
+# Core array operations
+numpy>=1.21.0
+
+# GPU operations (choose based on your CUDA version)
+cupy-cuda11x>=10.0.0  # For CUDA 11.x support
+# cupy-cuda12x>=12.0.0  # For CUDA 12.x support (uncomment if needed)
+
+# Video encoding/decoding
+av>=10.0.0  # PyAV for video container handling and libx264 fallback
+
+# Image codecs for 12-bit JPEG decoding
+imagecodecs>=2023.1.0  # Primary 12-bit JPEG decoder
+
+# UI/Progress bars
+tqdm>=4.65.0
+
+# === FALLBACK/OPTIONAL DEPENDENCIES ===
+
+# 12-bit JPEG fallback decoder (used if imagecodecs doesn't support 12-bit)
+pylibjpeg>=2.0.0
+pylibjpeg-libjpeg>=2.0.0
+
+# Zero-copy GPU encoding (significantly faster than ffmpeg subprocess)
+# Requires: NVIDIA Video Codec SDK, PyCUDA
+pycuda>=2022.1  # CUDA interop for PyNvVideoCodec
+# PyNvVideoCodec  # Must install manually from NVIDIA (not available on PyPI)
+
+# === EXTERNAL REQUIREMENTS ===
+# FFmpeg with NVENC support required for hardware encoding
+# Default path: /opt/8i/bin/ffmpeg
+# Install: Download from NVIDIA or compile with --enable-nvenc --enable-cuda
+
+# === INSTALLATION NOTES ===
+# 1. Install CUDA Toolkit (11.x or 12.x) matching your GPU
+# 2. Install cupy: pip install cupy-cuda11x (or cupy-cuda12x)
+# 3. Install imagecodecs with 12-bit JPEG support (may require building from source)
+# 4. For PyNvVideoCodec: https://github.com/NVIDIA/VideoProcessingFramework
+# 5. Ensure FFmpeg has NVENC support: /opt/8i/bin/ffmpeg -encoders | grep nvenc
